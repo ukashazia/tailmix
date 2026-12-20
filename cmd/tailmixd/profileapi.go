@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
+	"github.com/maisem/tailmix/operator"
 	tailmixprofile "github.com/maisem/tailmix/profile"
 	"github.com/maisem/tailmix/profilesocket"
 	"tailscale.com/ipn/ipnserver"
@@ -24,21 +26,23 @@ type profileAPIServer struct {
 }
 
 type profileAPIGroup struct {
-	ctx     context.Context
-	dir     string
-	stderr  io.Writer
-	mu      sync.Mutex
-	servers map[string]profileAPIServer
-	errs    chan error
+	ctx       context.Context
+	dir       string
+	operators *atomic.Pointer[operator.Set]
+	stderr    io.Writer
+	mu        sync.Mutex
+	servers   map[string]profileAPIServer
+	errs      chan error
 }
 
-func newProfileAPIGroup(ctx context.Context, dir string, stderr io.Writer) *profileAPIGroup {
+func newProfileAPIGroup(ctx context.Context, dir string, operators *atomic.Pointer[operator.Set], stderr io.Writer) *profileAPIGroup {
 	return &profileAPIGroup{
-		ctx:     ctx,
-		dir:     dir,
-		stderr:  stderr,
-		servers: map[string]profileAPIServer{},
-		errs:    make(chan error, 64),
+		ctx:       ctx,
+		dir:       dir,
+		operators: operators,
+		stderr:    stderr,
+		servers:   map[string]profileAPIServer{},
+		errs:      make(chan error, 64),
 	}
 }
 
@@ -65,21 +69,24 @@ func (g *profileAPIGroup) Start(rp runtimeProfile) error {
 	server := ipnserver.New(logf, logid.PublicID{}, backend.EventBus(), backend.NetMon())
 	server.SetLocalBackend(backend)
 	serverCtx, cancel := context.WithCancel(g.ctx)
+	split := splitOperators(listener, g.operators, backend, logf)
+	var others net.Listener = split.others
+	closer := io.Closer(split)
 	done := make(chan error, 1)
 
 	g.mu.Lock()
 	if _, exists := g.servers[rp.State.ID]; exists {
 		g.mu.Unlock()
 		cancel()
-		_ = listener.Close()
+		_ = closer.Close()
 		return fmt.Errorf("profile %q LocalAPI is already running", rp.State.ID)
 	}
-	g.servers[rp.State.ID] = profileAPIServer{cancel: cancel, done: done, path: path, close: listener}
+	g.servers[rp.State.ID] = profileAPIServer{cancel: cancel, done: done, path: path, close: closer}
 	g.mu.Unlock()
 
 	fmt.Fprintf(g.stderr, "profile %s LocalAPI socket %s\n", rp.State.ID, path)
 	go func(profileID string) {
-		err := server.Run(serverCtx, listener)
+		err := server.Run(serverCtx, others)
 		done <- err
 		if err != nil && serverCtx.Err() == nil {
 			select {
